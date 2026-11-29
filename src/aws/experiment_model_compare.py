@@ -91,22 +91,27 @@ def _fit_predict_lightgbm(X_tr, y_tr, X_te, task):
 
 
 def _fit_predict_elasticnet(X_tr, y_tr, X_te, task):
-    from sklearn.linear_model import LogisticRegression, ElasticNet
+    from sklearn.linear_model import SGDClassifier, SGDRegressor
     from sklearn.preprocessing import StandardScaler
     # Linear models need scaled features; trees don't, which is why this
     # helper (unlike the lightgbm one) scales internally.
+    # LogisticRegression(solver="saga")/ElasticNet (coordinate descent) took
+    # 8+ minutes per monthly refit on ~360k rows and still didn't fully
+    # converge -- sklearn's own docs recommend SGDClassifier/SGDRegressor
+    # with penalty="elasticnet" as the scalable equivalent for this n.
     X_tr = np.nan_to_num(X_tr, nan=0.0, posinf=0.0, neginf=0.0)
     X_te = np.nan_to_num(X_te, nan=0.0, posinf=0.0, neginf=0.0)
     scaler = StandardScaler().fit(X_tr)
     X_tr_s, X_te_s = scaler.transform(X_tr), scaler.transform(X_te)
 
     if task == "clf":
-        model = LogisticRegression(penalty="elasticnet", solver="saga", l1_ratio=0.5,
-                                    C=1.0, max_iter=2000, random_state=RANDOM_STATE)
+        model = SGDClassifier(loss="log_loss", penalty="elasticnet", l1_ratio=0.5,
+                               alpha=0.0001, max_iter=1000, random_state=RANDOM_STATE)
         model.fit(X_tr_s, y_tr)
         return model.predict_proba(X_te_s)[:, 1]
     else:
-        model = ElasticNet(alpha=0.01, l1_ratio=0.5, max_iter=5000, random_state=RANDOM_STATE)
+        model = SGDRegressor(penalty="elasticnet", l1_ratio=0.5, alpha=0.0001,
+                              max_iter=1000, random_state=RANDOM_STATE)
         model.fit(X_tr_s, y_tr)
         return model.predict(X_te_s)
 
