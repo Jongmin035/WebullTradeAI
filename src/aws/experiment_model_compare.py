@@ -186,9 +186,13 @@ def compute_turnover(predictions_df, top_n=30):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=["lightgbm", "elasticnet"], required=True)
+    parser.add_argument("--seed", type=int, default=RANDOM_STATE,
+                         help="overrides RANDOM_STATE -- lets a seed-robustness check "
+                              "catch a result that's a lucky draw rather than a real edge")
     args = parser.parse_args()
+    RANDOM_STATE = args.seed
 
-    print(f"=== Model comparison experiment: {args.model} (horizon=5, standard exit rule, matching production) ===")
+    print(f"=== Model comparison experiment: {args.model} seed={args.seed} (horizon=5, standard exit rule, matching production) ===")
 
     download_data_from_s3()
     symbols = list(set(fetch_sp500_symbols()) | set(ETF_SYMBOLS))
@@ -209,7 +213,8 @@ if __name__ == "__main__":
           f"CumReturn={metrics['cumulative_return']:.2%}  WinRate={metrics['win_rate']:.2%}")
 
     today_str = datetime.now().strftime("%Y-%m-%d")
-    tag = f"experiment-{args.model}-{today_str}"
+    seed_suffix = f"-seed{args.seed}" if args.seed != 42 else ""
+    tag = f"experiment-{args.model}{seed_suffix}-{today_str}"
     try:
         import boto3, json
         s3 = boto3.client("s3", region_name=os.getenv("AWS_REGION", "us-east-1"))
