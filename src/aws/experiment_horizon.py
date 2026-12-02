@@ -36,6 +36,7 @@ a separate prefix from the weekly production eval files.
 """
 
 import argparse
+import functools
 import os
 import sys
 from datetime import datetime
@@ -50,6 +51,7 @@ for d in (SRC_DIR, os.path.join(SRC_DIR, "core"), os.path.join(SRC_DIR, "pipelin
 
 from data_pipeline import load_all_symbols, fetch_sp500_symbols, ETF_SYMBOLS
 from metrics import kelly_fraction, sharpe_ratio, sortino_ratio
+import retrain as retrain_module
 from retrain import (
     download_data_from_s3, eval_lstm, ALL_YEARS,
 )
@@ -176,9 +178,14 @@ if __name__ == "__main__":
     parser.add_argument("--min-hold-days", type=int, default=10, help="Minimum days before a routine model-driven sell applies (0 = original behavior)")
     parser.add_argument("--stop-loss-pct", type=float, default=0.08, help="Price-based stop-loss override, as a fraction (default 0.08 = 8%%, matching live ATR_FALLBACK)")
     parser.add_argument("--tag", default="", help="Extra suffix for the S3 result tag, so a repeat run doesn't overwrite a prior one on the same day")
+    parser.add_argument("--seed", type=int, default=retrain_module.TRAIN_SEED, help="LSTM init/shuffle seed (default matches production TRAIN_SEED)")
     args = parser.parse_args()
 
-    print(f"=== Horizon experiment: horizon={args.horizon}  min_hold_days={args.min_hold_days}  stop_loss_pct={args.stop_loss_pct} ===")
+    # _train_lstm binds its seed as a default arg evaluated at import time, so
+    # reassigning TRAIN_SEED alone wouldn't reach it -- patch the function itself.
+    retrain_module._train_lstm = functools.partial(retrain_module._train_lstm, seed=args.seed)
+
+    print(f"=== Horizon experiment: horizon={args.horizon}  min_hold_days={args.min_hold_days}  stop_loss_pct={args.stop_loss_pct}  seed={args.seed} ===")
 
     download_data_from_s3()
     symbols = list(set(fetch_sp500_symbols()) | set(ETF_SYMBOLS))
@@ -205,8 +212,9 @@ if __name__ == "__main__":
           f"CumReturn={metrics['cumulative_return']:.2%}  WinRate={metrics['win_rate']:.2%}")
 
     today_str = datetime.now().strftime("%Y-%m-%d")
+    seed_suffix = f"-seed{args.seed}" if args.seed != retrain_module.TRAIN_SEED else ""
     tag_suffix = f"-{args.tag}" if args.tag else ""
-    tag = f"experiment-h{args.horizon}-mh{args.min_hold_days}-{today_str}{tag_suffix}"
+    tag = f"experiment-h{args.horizon}-mh{args.min_hold_days}-{today_str}{seed_suffix}{tag_suffix}"
     try:
         import boto3
         s3 = boto3.client("s3", region_name=os.getenv("AWS_REGION", "us-east-1"))
@@ -217,6 +225,7 @@ if __name__ == "__main__":
         import json
         summary = {
             "horizon": args.horizon, "min_hold_days": args.min_hold_days, "stop_loss_pct": args.stop_loss_pct,
+            "seed": args.seed,
             "sharpe": metrics["sharpe"], "sortino": metrics["sortino"],
             "cumulative_return": metrics["cumulative_return"], "win_rate": metrics["win_rate"],
             "turnover_mean_overlap_fraction": turnover["mean_overlap_fraction"],
