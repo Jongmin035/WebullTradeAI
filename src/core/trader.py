@@ -666,7 +666,13 @@ class Trader:
             # Execute sells first to free up cash before buys
             log.info(f"Sells: {len(sells)}  Buys: {len(buys)}")
             for symbol, dollar_amount in sells:
-                price = self.get_current_price(symbol)
+                try:
+                    price = self.get_current_price(symbol)
+                except Exception as e:
+                    # One untradeable symbol (e.g. delisted) must not abort every
+                    # other symbol's trade for the day.
+                    log.error(f"  SKIP {symbol}: price lookup failed ({e})")
+                    continue
                 trade = self._place_order(symbol, "SELL", dollar_amount, price)
                 if trade:
                     executed_trades.append(trade)
@@ -686,7 +692,11 @@ class Trader:
                             f"need ${required:.0f}, only ${remaining:.0f} settled cash left"
                         )
                         continue
-                    price = self.get_current_price(symbol)
+                    try:
+                        price = self.get_current_price(symbol)
+                    except Exception as e:
+                        log.error(f"  SKIP {symbol}: price lookup failed ({e})")
+                        continue
                     trade = self._place_order(symbol, "BUY", dollar_amount, price)
                     if trade:
                         executed_trades.append(trade)
