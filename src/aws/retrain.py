@@ -678,12 +678,20 @@ if __name__ == "__main__":
         candidate_preds   = {"lstm": lstm_preds,   "elasticnet": elasticnet_preds}
         candidate_metrics = {"lstm": lstm_metrics, "elasticnet": elasticnet_metrics}
         sortinos = {name: round(m.get("sortino", 0.0), 4) for name, m in candidate_metrics.items()}
-        winner        = max(sortinos, key=sortinos.get)
+        sharpes  = {name: round(m.get("sharpe", 0.0), 4)  for name, m in candidate_metrics.items()}
+
+        best_sortino = max(sortinos.values())
+        tied = [name for name, s in sortinos.items() if s == best_sortino]
+        winner = tied[0] if len(tied) == 1 else max(tied, key=sharpes.get)
+
         winner_preds   = candidate_preds[winner]
         winner_metrics = candidate_metrics[winner]
-        log.info(f"LSTM        Sortino: {sortinos['lstm']:.4f}  Sharpe: {lstm_metrics.get('sharpe', 0.0):.4f}")
-        log.info(f"ElasticNet  Sortino: {sortinos['elasticnet']:.4f}  Sharpe: {elasticnet_metrics.get('sharpe', 0.0):.4f}")
-        log.info(f"Winner: {winner}")
+        log.info(f"LSTM        Sortino: {sortinos['lstm']:.4f}  Sharpe: {sharpes['lstm']:.4f}")
+        log.info(f"ElasticNet  Sortino: {sortinos['elasticnet']:.4f}  Sharpe: {sharpes['elasticnet']:.4f}")
+        if len(tied) > 1:
+            log.info(f"Sortino tied between {tied} — broken by Sharpe. Winner: {winner}")
+        else:
+            log.info(f"Winner: {winner}")
 
         # Persist the day-level backtest breakdown and per-symbol predictions --
         # previously computed fresh every week and discarded, which is why a
@@ -745,6 +753,7 @@ if __name__ == "__main__":
         save_metadata(
             winner            = winner,
             sortino_scores    = sortinos,
+            sharpe_scores     = sharpes,
             trained_up_to     = clf_df["date"].max().date(),
             evaluation_months = EVAL_MONTHS,
         )
