@@ -6,7 +6,7 @@ Saves and loads trained model artifacts to/from local disk and S3.
 Local layout:  src/models/artifacts/{model_name}/
 S3 layout:     s3://{bucket}/models/{model_name}/
 
-Supported model names: lstm
+Supported model names: lstm, elasticnet
 Metadata file:         src/models/artifacts/metadata.json
 """
 
@@ -61,6 +61,7 @@ def save_artifacts(model_name, artifacts):
 
     artifacts keys and expected types:
       lstm       : clf_state_dict, clf_scaler, reg_state_dict, reg_scaler (dict + sklearn)
+      elasticnet : clf_model, clf_scaler, reg_model, reg_scaler (sklearn)
     """
     import torch
     d = _model_dir(model_name)

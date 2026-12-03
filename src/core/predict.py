@@ -371,6 +371,26 @@ def _predict_lstm(artifacts, features_df):
     return pd.DataFrame({"symbol": syms, "clf_prob": clf_prob, "reg_pred": reg_pred})
 
 
+def _predict_elasticnet(artifacts, features_df):
+    """Generate predictions using saved ElasticNet (SGD) models."""
+    feat_cols = [f for f in FEATURES if f in features_df.columns]
+    latest = (
+        features_df.sort_values("date")
+                   .groupby("symbol")
+                   .tail(1)
+                   .dropna(subset=feat_cols)
+    )
+    if latest.empty:
+        return pd.DataFrame(columns=["symbol", "clf_prob", "reg_pred"])
+
+    X = np.nan_to_num(latest[feat_cols].values.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+
+    clf_prob = artifacts["clf_model"].predict_proba(artifacts["clf_scaler"].transform(X))[:, 1]
+    reg_pred = artifacts["reg_model"].predict(artifacts["reg_scaler"].transform(X))
+
+    return pd.DataFrame({"symbol": latest["symbol"].values, "clf_prob": clf_prob, "reg_pred": reg_pred})
+
+
 # --- Public API ---
 
 def get_predictions_today(symbols):
@@ -387,12 +407,13 @@ def get_predictions_today(symbols):
             "No model metadata found. Run src/aws/retrain.py first."
         )
 
-    log.info(f"Using model: lstm  (trained up to {meta['trained_up_to']})")
+    winner = meta.get("winner", "lstm")
+    log.info(f"Using model: {winner}  (trained up to {meta['trained_up_to']})")
 
-    artifacts    = load_artifacts("lstm")
+    artifacts    = load_artifacts(winner)
     features_df  = load_latest_features(symbols, window_days=SEQ_LEN + 5)
 
-    preds = _predict_lstm(artifacts, features_df)
+    preds = _predict_lstm(artifacts, features_df) if winner == "lstm" else _predict_elasticnet(artifacts, features_df)
 
     preds = preds.dropna(subset=["clf_prob", "reg_pred"]).reset_index(drop=True)
     log.info(f"Generated predictions for {len(preds)} symbols")

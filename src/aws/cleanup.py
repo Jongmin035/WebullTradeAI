@@ -35,7 +35,7 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-KNOWN_MODELS = ["lstm"]
+KNOWN_MODELS = ["lstm", "elasticnet"]
 
 
 def confirm(prompt):

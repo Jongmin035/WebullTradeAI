@@ -26,6 +26,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 from dotenv import load_dotenv
+from sklearn.linear_model import SGDClassifier, SGDRegressor
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -458,6 +459,91 @@ def eval_lstm(clf_df, reg_df, actual_df=None):
 
 
 # ============================================================
+# ElasticNet helpers  (SGDClassifier/SGDRegressor — scalable equivalent of
+# LogisticRegression(solver="saga")/ElasticNet at this row count; validated
+# against LightGBM/LSTM in src/aws/experiment_model_compare.py)
+# ============================================================
+
+def _train_elasticnet(X_train, y_train, task="clf", seed=TRAIN_SEED):
+    X_train = np.nan_to_num(X_train, nan=0.0, posinf=0.0, neginf=0.0)
+    scaler  = StandardScaler().fit(X_train)
+    X_train_s = scaler.transform(X_train)
+
+    if task == "clf":
+        model = SGDClassifier(loss="log_loss", penalty="elasticnet", l1_ratio=0.5,
+                               alpha=0.0001, max_iter=1000, random_state=seed)
+    else:
+        model = SGDRegressor(penalty="elasticnet", l1_ratio=0.5, alpha=0.0001,
+                              max_iter=1000, random_state=seed)
+    model.fit(X_train_s, y_train)
+    return model, scaler
+
+
+def _predict_elasticnet(model, scaler, X, task="clf"):
+    X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+    X_s = scaler.transform(X)
+    return model.predict_proba(X_s)[:, 1] if task == "clf" else model.predict(X_s)
+
+
+def eval_elasticnet(clf_df, reg_df, actual_df=None):
+    """
+    Walk-forward ElasticNet eval on last EVAL_MONTHS, using the same
+    LSTM_TRAIN_WINDOW cap as eval_lstm so the two models are compared on
+    identical training windows.
+    Returns (predictions_df, metrics_dict).
+    """
+    clf_df["year_month"] = clf_df["date"].dt.to_period("M")
+    reg_df["year_month"] = reg_df["date"].dt.to_period("M")
+    if actual_df is not None:
+        actual_df["year_month"] = actual_df["date"].dt.to_period("M")
+    eval_set = _eval_months(clf_df)
+    months   = sorted(clf_df["year_month"].unique())
+    all_preds = []
+
+    for i in range(MIN_TRAIN_MONTHS, len(months) - 1):
+        test_month = months[i + 1]
+        if test_month not in eval_set:
+            continue
+
+        train_months  = months[:i + 1]
+        window_months = train_months[-LSTM_TRAIN_WINDOW:]
+        clf_tr = clf_df[clf_df["year_month"].isin(window_months)]
+        clf_te = clf_df[clf_df["year_month"] == test_month]
+        reg_tr = reg_df[reg_df["year_month"].isin(window_months)]
+        reg_te = reg_df[reg_df["year_month"] == test_month]
+        if len(clf_te) == 0 or len(reg_te) == 0:
+            continue
+
+        clf_model, clf_scaler = _train_elasticnet(clf_tr[FEATURES].values, clf_tr["target"].values, "clf")
+        clf_prob = _predict_elasticnet(clf_model, clf_scaler, clf_te[FEATURES].values, "clf")
+
+        reg_model, reg_scaler = _train_elasticnet(reg_tr[FEATURES].values, reg_tr["target"].values, "reg")
+        reg_pred = _predict_elasticnet(reg_model, reg_scaler, reg_te[FEATURES].values, "reg")
+
+        preds_clf = clf_te[["date", "symbol"]].copy().reset_index(drop=True)
+        preds_clf["clf_prob"] = clf_prob
+        preds_reg = reg_te[["date", "symbol"]].copy().reset_index(drop=True)
+        preds_reg["reg_pred"] = reg_pred
+        preds = preds_clf.merge(preds_reg, on=["date", "symbol"], how="inner")
+
+        _actual_src = actual_df if actual_df is not None else reg_df
+        actual = (
+            _actual_src[_actual_src["year_month"] == test_month][["date", "symbol", "target"]]
+            .rename(columns={"target": "actual_return"})
+        )
+        preds = preds.merge(actual, on=["date", "symbol"], how="inner")
+        if len(preds) == 0:
+            continue
+
+        all_preds.append(preds)
+        log.info(f"  ElasticNet {test_month}  train_rows={len(clf_tr):,}  test_rows={len(clf_te):,}")
+
+    predictions = pd.concat(all_preds, ignore_index=True)
+    metrics     = run_backtest(predictions, plot=False)
+    return predictions, metrics
+
+
+# ============================================================
 # Final model training  (all data, for deployment)
 # ============================================================
 
@@ -484,6 +570,25 @@ def train_final_lstm(clf_df, reg_df):
         "reg_state_dict": reg_model.state_dict(),
         "reg_scaler":     reg_scaler,
         "model_config":   cfg,
+    }
+
+
+def train_final_elasticnet(clf_df, reg_df):
+    """Train ElasticNet (SGD) clf + reg on the same LSTM_TRAIN_WINDOW months, for deployment."""
+    clf_df["year_month"] = clf_df["date"].dt.to_period("M")
+    reg_df["year_month"] = reg_df["date"].dt.to_period("M")
+    window = set(sorted(clf_df["year_month"].unique())[-LSTM_TRAIN_WINDOW:])
+    clf_df = clf_df[clf_df["year_month"].isin(window)]
+    reg_df = reg_df[reg_df["year_month"].isin(window)]
+
+    clf_model, clf_scaler = _train_elasticnet(clf_df[FEATURES].values, clf_df["target"].values, "clf")
+    reg_model, reg_scaler = _train_elasticnet(reg_df[FEATURES].values, reg_df["target"].values, "reg")
+
+    return {
+        "clf_model":  clf_model,
+        "clf_scaler": clf_scaler,
+        "reg_model":  reg_model,
+        "reg_scaler": reg_scaler,
     }
 
 
@@ -564,13 +669,21 @@ if __name__ == "__main__":
         spy_regimes = fetch_spy_regimes(start, end)
         rlog.end_step()
 
-        # 5. Evaluate LSTM
-        rlog.begin_step("evaluate_lstm")
-        log.info(f"\n--- Evaluating LSTM on last {EVAL_MONTHS} months ---")
+        # 5. Evaluate candidate models (LSTM, ElasticNet) — pick winner by Sortino
+        rlog.begin_step("evaluate_models")
+        log.info(f"\n--- Evaluating candidate models on last {EVAL_MONTHS} months ---")
         lstm_preds, lstm_metrics, _ = eval_lstm(clf_df.copy(), reg_df.copy(), actual_df.copy())
-        sortinos = {"lstm": round(lstm_metrics.get("sortino", 0.0), 4)}
-        winner   = "lstm"
-        log.info(f"LSTM Sortino: {sortinos['lstm']:.4f}  Sharpe: {lstm_metrics.get('sharpe', 0.0):.4f}")
+        elasticnet_preds, elasticnet_metrics = eval_elasticnet(clf_df.copy(), reg_df.copy(), actual_df.copy())
+
+        candidate_preds   = {"lstm": lstm_preds,   "elasticnet": elasticnet_preds}
+        candidate_metrics = {"lstm": lstm_metrics, "elasticnet": elasticnet_metrics}
+        sortinos = {name: round(m.get("sortino", 0.0), 4) for name, m in candidate_metrics.items()}
+        winner        = max(sortinos, key=sortinos.get)
+        winner_preds   = candidate_preds[winner]
+        winner_metrics = candidate_metrics[winner]
+        log.info(f"LSTM        Sortino: {sortinos['lstm']:.4f}  Sharpe: {lstm_metrics.get('sharpe', 0.0):.4f}")
+        log.info(f"ElasticNet  Sortino: {sortinos['elasticnet']:.4f}  Sharpe: {elasticnet_metrics.get('sharpe', 0.0):.4f}")
+        log.info(f"Winner: {winner}")
 
         # Persist the day-level backtest breakdown and per-symbol predictions --
         # previously computed fresh every week and discarded, which is why a
@@ -579,11 +692,11 @@ if __name__ == "__main__":
         try:
             import boto3
             today_str   = datetime.now().strftime("%Y-%m-%d")
-            results_df  = lstm_metrics.get("results_df")
+            results_df  = winner_metrics.get("results_df")
             if results_df is not None:
                 _s3 = boto3.client("s3", region_name=os.getenv("AWS_REGION", "us-east-1"))
                 results_df.to_csv(f"/tmp/{today_str}-eval-results.csv", index=False)
-                lstm_preds.to_parquet(f"/tmp/{today_str}-eval-predictions.parquet", index=False)
+                winner_preds.to_parquet(f"/tmp/{today_str}-eval-predictions.parquet", index=False)
                 _s3.upload_file(f"/tmp/{today_str}-eval-results.csv", bucket,
                                  f"retrain/eval/{today_str}-results.csv")
                 _s3.upload_file(f"/tmp/{today_str}-eval-predictions.parquet", bucket,
@@ -592,12 +705,15 @@ if __name__ == "__main__":
         except Exception as e:
             log.warning(f"Could not upload eval breakdown: {e}")
 
-        rlog.end_step(winner=winner, sortino=sortinos["lstm"], sharpe=lstm_metrics.get("sharpe", 0.0))
+        rlog.end_step(winner=winner, sortino=sortinos[winner], sharpe=winner_metrics.get("sharpe", 0.0))
 
-        # 6. Train final LSTM
-        rlog.begin_step("train_final_lstm")
-        log.info("\n--- Training final LSTM model on all data ---")
-        artifacts = train_final_lstm(clf_df.copy(), reg_df.copy())
+        # 6. Train final winning model
+        rlog.begin_step(f"train_final_{winner}")
+        log.info(f"\n--- Training final {winner} model on all data ---")
+        if winner == "lstm":
+            artifacts = train_final_lstm(clf_df.copy(), reg_df.copy())
+        else:
+            artifacts = train_final_elasticnet(clf_df.copy(), reg_df.copy())
         rlog.end_step()
 
         # 7. Train portfolio allocator
@@ -605,7 +721,7 @@ if __name__ == "__main__":
         log.info("\n--- Training portfolio allocator ---")
         try:
             from allocator import fetch_bucket_returns, build_allocator_df, walk_forward_allocate
-            venture_results = run_backtest(lstm_preds, plot=False)
+            venture_results = run_backtest(winner_preds, plot=False)
             if venture_results:
                 bucket_returns = fetch_bucket_returns(start, end)
                 alloc_df = build_allocator_df(
