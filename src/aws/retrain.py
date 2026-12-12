@@ -44,7 +44,7 @@ from sentiment import download_from_s3 as download_sentiment, update_all as upda
 from backtest import run_backtest
 from regime_pipeline import fetch_spy_regimes, FEATURES
 from model_store import (
-    save_artifacts, save_metadata,
+    save_artifacts, save_metadata, load_metadata,
     upload_artifacts_to_s3, upload_metadata_to_s3,
 )
 
@@ -158,6 +158,8 @@ NUM_WORKERS           = 4
 PATIENCE              = 10
 MAX_EPOCHS            = 200
 LSTM_TRAIN_WINDOW     = 36   # months; caps LSTM training data to avoid OOM on 500 symbols
+MIN_SWITCH_MARGIN     = 0.3  # candidate must beat last week's incumbent's Sortino by at least this
+                             # much to take over -- guards against flip-flopping on noise alone
 TRAIN_SEED            = 42  # fixed seed for LSTM init/shuffling -- without this, re-running the
                              # exact same config can swing Sharpe several-fold on randomness alone
                              # (confirmed directly: a horizon=5 repeat run went 0.43 -> 1.70 Sharpe
@@ -682,14 +684,27 @@ if __name__ == "__main__":
 
         best_sortino = max(sortinos.values())
         tied = [name for name, s in sortinos.items() if s == best_sortino]
-        winner = tied[0] if len(tied) == 1 else max(tied, key=sharpes.get)
+        candidate_winner = tied[0] if len(tied) == 1 else max(tied, key=sharpes.get)
+
+        prev_meta = load_metadata()
+        incumbent = prev_meta.get("winner") if prev_meta else None
+
+        if (incumbent and incumbent in sortinos and candidate_winner != incumbent
+                and sortinos[candidate_winner] - sortinos[incumbent] < MIN_SWITCH_MARGIN):
+            winner = incumbent
+        else:
+            winner = candidate_winner
 
         winner_preds   = candidate_preds[winner]
         winner_metrics = candidate_metrics[winner]
         log.info(f"LSTM        Sortino: {sortinos['lstm']:.4f}  Sharpe: {sharpes['lstm']:.4f}")
         log.info(f"ElasticNet  Sortino: {sortinos['elasticnet']:.4f}  Sharpe: {sharpes['elasticnet']:.4f}")
         if len(tied) > 1:
-            log.info(f"Sortino tied between {tied} — broken by Sharpe. Winner: {winner}")
+            log.info(f"Sortino tied between {tied} — broken by Sharpe. Candidate: {candidate_winner}")
+        if winner != candidate_winner:
+            margin = sortinos[candidate_winner] - sortinos[incumbent]
+            log.info(f"{candidate_winner} beat incumbent {incumbent} by {margin:.4f}, "
+                      f"below the {MIN_SWITCH_MARGIN} margin required to switch — keeping {incumbent}")
         else:
             log.info(f"Winner: {winner}")
 
