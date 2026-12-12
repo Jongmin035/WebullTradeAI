@@ -3,9 +3,11 @@ Pre-trade safety checks.
 
 Checks performed before every rebalance:
   1. VIX circuit breaker  — VIX >= 40: sell all; VIX >= 25: halve weights
-  2. Drawdown halt         — portfolio down >= 15% from peak: sell all
-  3. Prediction sanity     — clf_prob in [0, 1]
-  4. Weight sanity         — total allocation <= 100%, no single position > 20%
+  2. Recent performance    — trailing 5-day return <= -3%: halve weights (catches a
+                              model that's gone bad faster than the weekly retrain would)
+  3. Drawdown halt         — portfolio down >= 15% from peak: sell all
+  4. Prediction sanity     — clf_prob in [0, 1]
+  5. Weight sanity         — total allocation <= 100%, no single position > 20%
 
 Usage:
     from safeguards import run_checks
@@ -34,6 +36,8 @@ log = logging.getLogger(__name__)
 VIX_HALT_THRESHOLD   = 40    # VIX at or above → sell all positions, no new trades
 VIX_REDUCE_THRESHOLD = 25    # VIX at or above → halve Kelly weights
 MAX_DRAWDOWN         = 0.15  # 15% drop from peak → sell all, halt trading
+PERF_LOOKBACK_DAYS    = 5     # trading days
+PERF_REDUCE_THRESHOLD = -0.03 # trailing-N-day return at or below this → halve position sizes
 MAX_SINGLE_WEIGHT    = 0.20  # 20% max per position
 ATR_MULTIPLIER       = 2.0   # stop triggers when price falls 2×ATR14 below its high-water mark
 ATR_FALLBACK         = 0.08  # fallback trailing stop % if ATR fetch fails
@@ -192,6 +196,30 @@ def _check_vix(vix):
     return "OK", f"VIX={vix:.1f} (normal)"
 
 
+def check_recent_performance():
+    """
+    Look at the bot's own trailing PERF_LOOKBACK_DAYS-day realized return
+    (from dashboard stats.json, already logged daily). Halve position sizes
+    if it's deeply negative -- catches a model that's gone bad faster than
+    the weekly retrain's walk-forward eval would.
+    """
+    from dashboard_logger import load_stats
+    history = [h for h in load_stats().get("history", []) if not h.get("error")]
+    if len(history) < PERF_LOOKBACK_DAYS:
+        return "OK", "Not enough history for performance check"
+    recent = history[-PERF_LOOKBACK_DAYS:]
+    cum_return = 1.0
+    for day in recent:
+        cum_return *= (1 + day.get("today_change_pct", 0) / 100)
+    cum_return -= 1.0
+    if cum_return <= PERF_REDUCE_THRESHOLD:
+        return "REDUCE", (
+            f"Trailing {PERF_LOOKBACK_DAYS}-day return {cum_return:.1%} <= "
+            f"{PERF_REDUCE_THRESHOLD:.0%} — halving position sizes pending next retrain"
+        )
+    return "OK", f"Trailing {PERF_LOOKBACK_DAYS}-day return {cum_return:.1%}"
+
+
 def _check_drawdown(current_value, peak):
     drawdown = (peak - current_value) / peak
     if drawdown >= MAX_DRAWDOWN:
@@ -258,7 +286,16 @@ def run_checks(portfolio_value, predictions=None, target_weights=None):
     except Exception as e:
         log.warning(f"Safeguard VIX check skipped — could not fetch VIX: {e}")
 
-    # 2. Drawdown halt
+    # 2. Recent performance circuit breaker
+    try:
+        action, reason = check_recent_performance()
+        log.info(f"Safeguard performance check: {reason}")
+        if action == "REDUCE":
+            scale = min(scale, 0.5)
+    except Exception as e:
+        log.warning(f"Safeguard performance check skipped — could not load stats: {e}")
+
+    # 3. Drawdown halt
     peak = max(load_peak(portfolio_value), portfolio_value)
     save_peak(peak)
     action, reason = _check_drawdown(portfolio_value, peak)
@@ -266,13 +303,13 @@ def run_checks(portfolio_value, predictions=None, target_weights=None):
     if action == "HALT":
         return "HALT", reason, 0.0
 
-    # 3. Prediction sanity
+    # 4. Prediction sanity
     if predictions is not None and not predictions.empty:
         ok, reason = _check_predictions(predictions)
         if not ok:
             return "HALT", f"Bad model output — {reason}", 0.0
 
-    # 4. Weight sanity
+    # 5. Weight sanity
     if target_weights:
         ok, reason = _check_weights(target_weights)
         if not ok:
